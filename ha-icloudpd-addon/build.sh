@@ -1,12 +1,8 @@
-#!/bin/bash
+#!/bin/sh
+set -eu
 
-# Nome dell'immagine Docker
-IMAGE_NAME="filippo125/ha-icloudpd-addon"
-TAG="2.91"
+addon_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+tag=${TAG:-filippo125/ha-icloudpd-addon:1.35.0}
+platform=${PLATFORM:-linux/amd64}
 
-# Costruisce l'immagine per architettura amd64
-docker buildx create --use
-
-docker buildx build --platform linux/amd64 -t $IMAGE_NAME:$TAG . --push
-
-echo "Build completata e pushata per $IMAGE_NAME:$TAG (amd64)"
+docker buildx build --platform "$platform" --tag "$tag" "$@" "$addon_dir"

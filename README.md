@@ -13,15 +13,17 @@ Each directory contains an add-on ready to install through a custom repository.
 
 ## iCloud Photo Downloader (`ha-icloudpd-addon`)
 
-- Base image: `icloudpd/icloudpd:1.26.1`
-- Provides a supervisor panel with icon `mdi:cloud-download`
-- Mounts `media` read/write to store photos under `/media/photos`
-- Defaults: uses MFA and password providers exposed by the built-in web UI
+- Home Assistant builds the add-on image for `aarch64` and `amd64` using the iCloud Photo Downloader fork at `1.35.0`.
+- The default destination is `/media/photos`. Each album gets its own directory, with the original iCloud folder hierarchy and year/month subfolders.
+- The add-on checks for new photos and albums immediately after sign-in and every 3,600 seconds by default. It keeps the iCloud session under `/data/icloudpd-cookies` between restarts.
 
 ### Usage tips
-1. Make sure Home Assistant exposes the destination folder (`/media/photos`).
-2. Enter your iCloud credentials through the add-on web UI on first launch.
-3. Complete the two-factor authentication process when prompted.
+
+1. Set `ICLOUD_USERNAME`, start the add-on, and select **Open Web UI** in Home Assistant. Enter your password and two-factor code when prompted.
+2. Leave `ICLOUD_AUTO_DISCOVERY_ALBUM` enabled to back up albums. Set `ICLOUD_ALBUM` to an album path to back up only that album. To include photos outside albums, turn off discovery and leave the album field empty for a whole-library download.
+3. Keep `DRY_RUN` set to `false` to write files. If a previous configuration saved `true`, change it to `false` after updating. Set `ICLOUD_WATCH_INTERVAL_SECONDS` to `0` for a single pass.
+
+For a local Docker build from the repository root, run `sh ha-icloudpd-addon/build.sh --load`. Set `PLATFORM=linux/arm64` for an ARM64 build.
 
 ## go2rtc + neolink (Reolink 2-way) (`go2rtc_neolink`)
 

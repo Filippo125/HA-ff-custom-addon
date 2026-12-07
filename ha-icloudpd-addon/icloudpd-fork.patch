@@ -1,0 +1,370 @@
+From f0d5bd35514b4bb34b14fc8685326ceb27ad7932 Mon Sep 17 00:00:00 2001
+From: Filippo Ferrazini <ff@nethive.it>
+Date: Sun, 6 Dec 2026 19:03:46 +0100
+Subject: [PATCH] Preserve album folders and periodic downloads on v1.35.0
+
+---
+ docs/naming.md                            |   2 +-
+ docs/reference.md                         |  11 +++
+ docs/selecting.md                         |  11 ++-
+ src/icloudpd/base.py                      |  64 ++++++++-----
+ src/icloudpd/cli.py                       |  56 ++++++++++--
+ src/icloudpd/config.py                    |   2 +
+ src/icloudpd/paths.py                     |  15 ++++
+ tests/test_album_watch.py                 | 104 ++++++++++++++++++++++
+ tests/test_only_print_filenames_albums.py |   4 +-
+ tests/test_prune.py                       |   8 +-
+ 10 files changed, 243 insertions(+), 34 deletions(-)
+ create mode 100644 tests/test_album_watch.py
+
+diff --git a/docs/naming.md b/docs/naming.md
+index 7e27ea9..ddbe44d 100644
+--- a/docs/naming.md
++++ b/docs/naming.md
+@@ -21 +21 @@ Specifying `--folder-structure none` (in any letter case) will put all files int
+-Albums don't get folders of their own: assets selected with [`--album`](album-parameter) are saved in the same folder structure as the rest of the library. To keep albums apart, run `icloudpd` with a different [`--directory`](directory-parameter) for each album.
++Assets selected by album go under that album's path inside the download directory. The date folders go below it. With `--folder-structure none`, files go directly into their album folder. A whole-library download uses date folders directly under the download directory.
+diff --git a/docs/reference.md b/docs/reference.md
+index 957c6e4..4d9ba22 100644
+--- a/docs/reference.md
++++ b/docs/reference.md
+@@ -65,0 +66,11 @@ code 2 without doing anything. The rejected combinations are listed with each op
++    Each selected album is saved in a folder with that path.
++
++(auto-discovery-album-parameter)=
++`--auto-discovery-album`
++:   Discover the albums in the selected library on each run. Downloads go into separate
++    album folders. Hidden and Recently Deleted are excluded. This overrides manual album selection.
++
++(exclude-album-parameter)=
++`--exclude-album X`
++:   Skip an album during automatic discovery. Use the full path shown by
++    [`--list-albums`](list-albums-parameter) and repeat the option to skip several albums.
+diff --git a/docs/selecting.md b/docs/selecting.md
+index c2adbfe..4ab9482 100644
+--- a/docs/selecting.md
++++ b/docs/selecting.md
+@@ -31 +31,10 @@ The list also contains the albums iCloud makes itself, such as `Favorites`, `Vid
+-Album names are not used for folders: assets from all albums go into the normal [folder structure](folder-structure).
++Each selected album gets its own [folder structure](folder-structure). A photo that belongs to two selected albums is saved in both folders.
++
++Use `--auto-discovery-album` to discover albums on each run. It excludes Hidden and Recently Deleted. Repeat `--exclude-album` with the full album paths to skip more albums. With [`--watch-with-interval`](watch-with-interval-parameter), newly added albums are picked up on the next pass.
++
++```bash
++icloudpd --username my@email.address --directory /photos --auto-discovery-album \
++  --exclude-album "Screenshots" --watch-with-interval 3600
++```
++
++Automatic discovery backs up albums. To include every asset in the library, run a whole-library download without album selection. Local deletion and orphan pruning require a whole-library download. Options that delete from iCloud after downloading require one album or a whole-library download.
+diff --git a/src/icloudpd/base.py b/src/icloudpd/base.py
+index 257d736..38321bb 100644
+--- a/src/icloudpd/base.py
++++ b/src/icloudpd/base.py
+@@ -47 +47 @@ from tzlocal import get_localzone
+-from foundation.core import identity, map_, partial_1_1
++from foundation.core import identity
+@@ -59 +59 @@ from icloudpd.password_provider import PasswordProvider
+-from icloudpd.paths import local_download_path, remove_unicode_chars
++from icloudpd.paths import album_subdirectory, local_download_path, remove_unicode_chars
+@@ -395 +395 @@ def run_with_configs(global_config: GlobalConfig, user_configs: Sequence[UserCon
+-            interval: Sequence[int] = range(1, watch_interval)
++            interval: Sequence[int] = range(watch_interval)
+@@ -549 +549 @@ def _process_all_users_once(
+-                else (lambda _s, _c, _p: NOT_DOWNLOADED)
++                else (lambda _s, _c, _p, _album: NOT_DOWNLOADED)
+@@ -767,0 +768 @@ def download_builder(
++    album_directory: str = "",
+@@ -802,0 +804,2 @@ def download_builder(
++    date_path = os.path.join(album_directory, date_path)
++
+@@ -1503 +1506 @@ def core_single_run(
+-    downloader: Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult],
++    downloader: Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult],
+@@ -1652 +1655,3 @@ def core_single_run(
+-                    if len(user_config.albums) == 0:
++                    if user_config.auto_discovery_album:
++                        album_phrase = " from discovered albums"
++                    elif len(user_config.albums) == 0:
+@@ -1661,11 +1666,23 @@ def core_single_run(
+-                    albums: Iterable[PhotoAlbum] = (
+-                        list(map_(library_object.albums.__getitem__, user_config.albums))
+-                        if len(user_config.albums) > 0
+-                        else [library_object.all]
+-                    )
+-                    album_lengths: Callable[[Iterable[PhotoAlbum]], Iterable[int]] = partial_1_1(
+-                        map_, len
+-                    )
+-
+-                    def sum_(inp: Iterable[int]) -> int:
+-                        return sum(inp)
++                    albums: list[tuple[str, PhotoAlbum]]
++                    if user_config.auto_discovery_album:
++                        excluded = {"Hidden", "Recently Deleted", *user_config.exclude_albums}
++                        albums = [
++                            (title, album)
++                            for title, album in library_object.albums.items()
++                            if title not in excluded
++                        ]
++                        if not albums:
++                            logger.info("No albums matched automatic discovery")
++                    elif user_config.albums:
++                        available = library_object.albums
++                        albums = []
++                        for title in dict.fromkeys(user_config.albums):
++                            if title in available:
++                                albums.append((title, available[title]))
++                            elif title == "All Photos":
++                                albums.append(("", library_object.all))
++                            else:
++                                logger.error("Unknown album: %s", title)
++                                return 1
++                    else:
++                        albums = [("", library_object.all)]
+@@ -1673,3 +1690,4 @@ def core_single_run(
+-                    album_sizes = list(album_lengths(albums))
+-                    photos_count: int | None = sum_(album_sizes)
+-                    for photo_album, album_size in zip(albums, album_sizes, strict=True):
++                    for title, photo_album in albums:
++                        album_directory = album_subdirectory(title) if title else ""
++                        album_size = len(photo_album)
++                        photos_count: int | None = album_size
+@@ -1735 +1753,3 @@ def core_single_run(
+-                            directory,
++                            os.path.join(directory, album_directory)
++                            if album_directory
++                            else directory,
+@@ -1770 +1790 @@ def core_single_run(
+-                                    download_photo(consecutive_files_found, item)
++                                    download_photo(consecutive_files_found, item, album_directory)
+diff --git a/src/icloudpd/cli.py b/src/icloudpd/cli.py
+index 86f016f..7b40111 100644
+--- a/src/icloudpd/cli.py
++++ b/src/icloudpd/cli.py
+@@ -5,0 +6,2 @@ import sys
++from contextlib import suppress
++from importlib.metadata import PackageNotFoundError, version
+@@ -98 +100 @@ def add_options_for_user(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
+-        help="Album(s) to download, or the whole collection if not specified",
++        help="Album(s) to download into separate folders, or the whole collection if not specified",
+@@ -102,0 +105,12 @@ def add_options_for_user(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
++    cloned.add_argument(
++        "--auto-discovery-album",
++        help="Download each discovered album into its own folder, excluding Hidden and Recently Deleted",
++        action="store_true",
++    )
++    cloned.add_argument(
++        "--exclude-album",
++        help="Skip a named album during automatic discovery. Can be repeated",
++        action="append",
++        default=[],
++        dest="exclude_albums",
++    )
+@@ -192 +206 @@ def add_options_for_user(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
+-        help="Folder structure. If set to `none`, all photos will be placed into the download directory. Default: %(default)s",
++        help="Folder structure within the download or album directory. Use `none` for no date subfolders. Default: %(default)s",
+@@ -559,0 +574,2 @@ def map_to_config(user_ns: argparse.Namespace) -> UserConfig:
++        auto_discovery_album=user_ns.auto_discovery_album,
++        exclude_albums=tuple(user_ns.exclude_albums),
+@@ -676,0 +693 @@ def delete_list_error(global_ns: GlobalConfig, user_nses: Sequence[UserConfig])
++                ("--auto-discovery-album", user_ns.auto_discovery_album),
+@@ -742 +759,6 @@ def cli() -> int:
+-        print(foundation.version_info_formatted())
++        version_text = foundation.version_info_formatted()
++        if foundation.version_info.version == "0.0.1":
++            # Source installations have package metadata but no CI commit stamp.
++            with suppress(PackageNotFoundError):
++                version_text = f"version:{version('icloudpd')}"
++        print(version_text)
+@@ -755,0 +778,16 @@ def cli() -> int:
++        elif any(
++            (user_ns.albums or user_ns.auto_discovery_album)
++            and (user_ns.auto_delete or user_ns.prune_orphans)
++            for user_ns in user_nses
++        ):
++            print("--auto-delete and --prune-orphans require a whole-library download")
++            return 2
++
++        elif any(
++            (len(set(user_ns.albums)) > 1 or user_ns.auto_discovery_album)
++            and (user_ns.delete_after_download or user_ns.keep_icloud_recent_days is not None)
++            for user_ns in user_nses
++        ):
++            print("iCloud deletion after downloading requires a single album or the whole library")
++            return 2
++
+@@ -971,0 +1010,4 @@ def validate_folder_structure(folder_structure: str) -> str:
++    # Older versions of the fork put the album prefix in the date format.
++    folder_structure = folder_structure.removeprefix("{album}/")
++    if folder_structure == "{album}":
++        return "none"
+@@ -976,2 +1018 @@ def validate_folder_structure(folder_structure: str) -> str:
+-            folder_structure.format(datetime.datetime.now())
+-            return folder_structure
++            sample = pathlib.PureWindowsPath(folder_structure.format(datetime.datetime.now()))
+@@ -981,0 +1023,5 @@ def validate_folder_structure(folder_structure: str) -> str:
++        if sample.anchor or ".." in sample.parts:
++            raise argparse.ArgumentTypeError(
++                "--folder-structure must stay inside the download directory"
++            )
++        return folder_structure
+diff --git a/src/icloudpd/config.py b/src/icloudpd/config.py
+index 31557fe..b6921ad 100644
+--- a/src/icloudpd/config.py
++++ b/src/icloudpd/config.py
+@@ -25,0 +26,2 @@ class _DefaultConfig:
++    auto_discovery_album: bool = False
++    exclude_albums: Sequence[str] = ()
+diff --git a/src/icloudpd/paths.py b/src/icloudpd/paths.py
+index 30785c5..27cb224 100644
+--- a/src/icloudpd/paths.py
++++ b/src/icloudpd/paths.py
+@@ -3,0 +4 @@ import os
++import re
+@@ -22,0 +24,14 @@ def clean_filename(filename: str) -> str:
++def album_subdirectory(title: str) -> str:
++    """Keep iCloud's folder hierarchy and escape characters invalid in local paths."""
++
++    def escape(match: re.Match[str]) -> str:
++        return "".join(f"%{ord(character):02X}" for character in match[0])
++
++    return os.path.join(
++        *(
++            re.sub(r'[<>:"\\|?*%\x00-\x1f]|[. ]+$', escape, part) or "%2F"
++            for part in title.split("/")
++        )
++    )
++
++
+diff --git a/tests/test_album_watch.py b/tests/test_album_watch.py
+new file mode 100644
+index 0000000..96f91be
+--- /dev/null
++++ b/tests/test_album_watch.py
+@@ -0,0 +1,104 @@
++import json
++import sys
++import time
++from pathlib import Path
++from shutil import copytree
++from unittest import mock
++
++import pytest
++from vcr import VCR
++from vcr.request import Request
++
++from icloudpd import base, download
++from icloudpd.cli import cli
++from pyicloud_ipd.services.photos import PhotoAlbum, PhotoLibrary
++from tests.helpers import recorded_sizes_ignored
++
++
++def test_watch_downloads_each_album_and_discovers_new_albums(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    fixtures = Path(__file__).parent
++    cookies = tmp_path / "cookies"
++    copytree(fixtures / "cookie", cookies)
++    photos = tmp_path / "photos"
++    album_names = ["Family", "Trips/Italy", "Hidden", "Recently Deleted", "Screenshots"]
++
++    def albums(library: PhotoLibrary) -> dict[str, PhotoAlbum]:
++        return {name: library.all for name in album_names}
++
++    monkeypatch.setattr(PhotoLibrary, "albums", property(albums))
++    monkeypatch.setenv("CLIENT_ID", "DE309E26-942E-11E8-92F5-14109FE0B321")
++    monkeypatch.setattr(
++        sys,
++        "argv",
++        [
++            "icloudpd",
++            "--username",
++            "jdoe@gmail.com",
++            "--password",
++            "password1",
++            "--directory",
++            str(photos),
++            "--cookie-directory",
++            str(cookies),
++            "--auto-discovery-album",
++            "--exclude-album",
++            "Screenshots",
++            "--folder-structure",
++            "{album}/{:%Y/%m/%d}",
++            "--watch-with-interval",
++            "1",
++            "--recent",
++            "1",
++            "--skip-live-photos",
++            "--no-progress-bar",
++        ],
++    )
++    initial_files = {
++        "Family/2018/07/31/IMG_7409.JPG",
++        "Trips/Italy/2018/07/31/IMG_7409.JPG",
++    }
++
++    class StopWatching(Exception):
++        pass
++
++    def wait(seconds: int) -> None:
++        assert seconds == 1
++        files = {path.relative_to(photos).as_posix() for path in photos.rglob("*.JPG")}
++        if "New album" not in album_names:
++            assert files == initial_files
++            album_names.append("New album")
++            time.sleep(seconds)
++        else:
++            assert files == initial_files | {"New album/2018/07/31/IMG_7409.JPG"}
++            raise StopWatching
++
++    def match_record_type(first: Request, second: Request) -> None:
++        # Indexing and photo listing use the same URL with different query types.
++        if first.path == second.path and first.path.endswith("/records/query"):
++            first_query = (json.loads(first.body or "{}") or {}).get("query", {})
++            second_query = (json.loads(second.body or "{}") or {}).get("query", {})
++            record_type = first_query.get("recordType")
++            if record_type == "CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted":
++                record_type = "CPLAssetAndMasterByAddedDate"
++            assert record_type == second_query.get("recordType")
++
++    vcr = VCR(decode_compressed_response=True, record_mode="none")
++    vcr.register_matcher("record_type", match_record_type)
++    with (
++        mock.patch.object(base, "time", wraps=time) as clock,
++        mock.patch.object(download, "download_media", wraps=download.download_media) as fetch,
++        recorded_sizes_ignored(),
++        vcr.use_cassette(
++            str(fixtures / "vcr_cassettes" / "listing_photos.yml"),
++            allow_playback_repeats=True,
++            match_on=("method", "uri", "record_type"),
++        ),
++    ):
++        clock.sleep.side_effect = wait
++        with pytest.raises(StopWatching):
++            cli()
++
++    assert clock.sleep.call_count == 2
++    assert fetch.call_count == 3
+diff --git a/tests/test_only_print_filenames_albums.py b/tests/test_only_print_filenames_albums.py
+index 066aa2f..d75b984 100644
+--- a/tests/test_only_print_filenames_albums.py
++++ b/tests/test_only_print_filenames_albums.py
+@@ -58,2 +58,2 @@ class OnlyPrintFilenamesAlbumsTestCase(TestCase):
+-                os.path.join(data_dir, os.path.normpath("2018/07/31/IMG_7409.JPG")),
+-                os.path.join(data_dir, os.path.normpath("2018/07/31/IMG_7409.MOV")),
++                os.path.join(data_dir, os.path.normpath("Library/2018/07/31/IMG_7409.JPG")),
++                os.path.join(data_dir, os.path.normpath("Library/2018/07/31/IMG_7409.MOV")),
+diff --git a/tests/test_prune.py b/tests/test_prune.py
+index 59980b1..e83b0a1 100644
+--- a/tests/test_prune.py
++++ b/tests/test_prune.py
+@@ -474 +474 @@ def run_shared_download(
+-    downloader: Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult],
++    downloader: Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult],
+@@ -510,2 +510,4 @@ def downloader_for(
+-) -> Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult]:
+-    def download(_icloud: PyiCloudService, _counter: Counter, item: PhotoAsset) -> DownloadResult:
++) -> Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult]:
++    def download(
++        _icloud: PyiCloudService, _counter: Counter, item: PhotoAsset, _album: str
++    ) -> DownloadResult:
