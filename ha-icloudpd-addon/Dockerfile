@@ -13,16 +13,16 @@ RUN git init -q \
     && git checkout --detach FETCH_HEAD
 COPY icloudpd-fork.patch /tmp/icloudpd-fork.patch
 RUN git apply --unidiff-zero --index /tmp/icloudpd-fork.patch \
-    && test "$(git write-tree)" = 81f88f7ecf949617d404438a3ef140f12de309a6 \
+    && test "$(git write-tree)" = 3ef7c51b47cb345a3d2e3c7959bfdad6578ee580 \
     && python -m venv /opt/icloudpd \
     && /opt/icloudpd/bin/pip install --no-cache-dir .
 
 FROM python:3.12-slim-bookworm
 LABEL io.hass.type="addon" \
-      io.hass.version="1.35.0" \
+      io.hass.version="1.35.1" \
       io.hass.arch="aarch64|amd64" \
       org.opencontainers.image.source="https://github.com/Filippo125/icloud_photos_downloader" \
-      org.opencontainers.image.revision="f0d5bd35514b4bb34b14fc8685326ceb27ad7932"
+      org.opencontainers.image.revision="7999f812cae88990baa266cb5f12f3df0921072e"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends jq nginx tzdata \

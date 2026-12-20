@@ -368,3 +368,44 @@ index 59980b1..e83b0a1 100644
 +    def download(
 +        _icloud: PyiCloudService, _counter: Counter, item: PhotoAsset, _album: str
 +    ) -> DownloadResult:
+
+From 7999f812cae88990baa266cb5f12f3df0921072e Mon Sep 17 00:00:00 2001
+From: Filippo Ferrazini <ff@nethive.it>
+Date: Sun, 20 Dec 2026 10:10:08 +0100
+Subject: [PATCH] Backport the iCloud sign-in compatibility fix
+
+---
+ src/pyicloud_ipd/base.py   |  2 ++
+ tests/test_auth_headers.py | 16 ++++++++++++++++
+ 2 files changed, 18 insertions(+)
+ create mode 100644 tests/test_auth_headers.py
+
+diff --git a/src/pyicloud_ipd/base.py b/src/pyicloud_ipd/base.py
+index ebdd0d2..7fddf6d 100644
+--- a/src/pyicloud_ipd/base.py
++++ b/src/pyicloud_ipd/base.py
+@@ -615,0 +616,2 @@ class PyiCloudService:
++            # Apple requires the frame ID on signin/init (upstream #1557).
++            "X-Apple-Frame-Id": self.client_id,
+diff --git a/tests/test_auth_headers.py b/tests/test_auth_headers.py
+new file mode 100644
+index 0000000..83d8bc1
+--- /dev/null
++++ b/tests/test_auth_headers.py
+@@ -0,0 +1,16 @@
++from unittest import TestCase, mock
++
++from pyicloud_ipd.base import PyiCloudService
++
++
++class AuthHeadersTestCase(TestCase):
++    def test_frame_id_matches_oauth_state_when_signing_in(self) -> None:
++        service = mock.Mock(spec=PyiCloudService)
++        service.client_id = "auth-0b3e2c1a-0000-4000-8000-000000000000"
++        service.domain = "com"
++        service.session_data = {}
++
++        headers = PyiCloudService._get_auth_headers(service)
++
++        self.assertEqual(headers["X-Apple-Frame-Id"], service.client_id)
++        self.assertEqual(headers["X-Apple-OAuth-State"], service.client_id)
