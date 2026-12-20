@@ -13,7 +13,7 @@ Each directory contains an add-on ready to install through a custom repository.
 
 ## iCloud Photo Downloader (`ha-icloudpd-addon`)
 
-- Home Assistant builds the add-on image for `aarch64` and `amd64`. Add-on `1.35.1` uses the iCloud Photo Downloader `1.35.0` fork and includes the fix for Apple's HTTP 503 at sign-in. [Upstream fix](https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases/tag/v1.36.2)
+- Home Assistant builds the add-on image for `aarch64` and `amd64`. Add-on `1.35.2` uses the iCloud Photo Downloader `1.35.0` fork with the sign-in fixes for HTTP 400 (`-900007`) and HTTP 503. [HTTP 400 fix](https://github.com/icloud-photos-downloader/icloud_photos_downloader/pull/1530) · [HTTP 503 fix](https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases/tag/v1.36.2)
 - The default destination is `/media/photos`. Each album gets its own directory, with the original iCloud folder hierarchy and year/month subfolders.
 - The add-on checks for new photos and albums immediately after sign-in and every 3,600 seconds by default. It keeps the iCloud session under `/data/icloudpd-cookies` between restarts.
 

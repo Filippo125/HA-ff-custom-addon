@@ -1,31 +1,12 @@
-From f0d5bd35514b4bb34b14fc8685326ceb27ad7932 Mon Sep 17 00:00:00 2001
-From: Filippo Ferrazini <ff@nethive.it>
-Date: Sun, 6 Dec 2026 19:03:46 +0100
-Subject: [PATCH] Preserve album folders and periodic downloads on v1.35.0
-
----
- docs/naming.md                            |   2 +-
- docs/reference.md                         |  11 +++
- docs/selecting.md                         |  11 ++-
- src/icloudpd/base.py                      |  64 ++++++++-----
- src/icloudpd/cli.py                       |  56 ++++++++++--
- src/icloudpd/config.py                    |   2 +
- src/icloudpd/paths.py                     |  15 ++++
- tests/test_album_watch.py                 | 104 ++++++++++++++++++++++
- tests/test_only_print_filenames_albums.py |   4 +-
- tests/test_prune.py                       |   8 +-
- 10 files changed, 243 insertions(+), 34 deletions(-)
- create mode 100644 tests/test_album_watch.py
-
 diff --git a/docs/naming.md b/docs/naming.md
-index 7e27ea9..ddbe44d 100644
+index 7e27ea9225821c57aaa6cdc559d2ec0b678e3f6f..ddbe44d828ce34b5199e2c2cac36c4afb746359b 100644
 --- a/docs/naming.md
 +++ b/docs/naming.md
 @@ -21 +21 @@ Specifying `--folder-structure none` (in any letter case) will put all files int
 -Albums don't get folders of their own: assets selected with [`--album`](album-parameter) are saved in the same folder structure as the rest of the library. To keep albums apart, run `icloudpd` with a different [`--directory`](directory-parameter) for each album.
 +Assets selected by album go under that album's path inside the download directory. The date folders go below it. With `--folder-structure none`, files go directly into their album folder. A whole-library download uses date folders directly under the download directory.
 diff --git a/docs/reference.md b/docs/reference.md
-index 957c6e4..4d9ba22 100644
+index 957c6e446e6c2e9d51172315d4c754e89b6c3e29..4d9ba2251123d376e35c92be29a7ef320bfd5263 100644
 --- a/docs/reference.md
 +++ b/docs/reference.md
 @@ -65,0 +66,11 @@ code 2 without doing anything. The rejected combinations are listed with each op
@@ -41,7 +22,7 @@ index 957c6e4..4d9ba22 100644
 +:   Skip an album during automatic discovery. Use the full path shown by
 +    [`--list-albums`](list-albums-parameter) and repeat the option to skip several albums.
 diff --git a/docs/selecting.md b/docs/selecting.md
-index c2adbfe..4ab9482 100644
+index c2adbfe6ce2094c5af7f6c9dec77c886a2893a99..4ab9482502e624311da7e6a0d3723ebe8e66836d 100644
 --- a/docs/selecting.md
 +++ b/docs/selecting.md
 @@ -31 +31,10 @@ The list also contains the albums iCloud makes itself, such as `Favorites`, `Vid
@@ -57,7 +38,7 @@ index c2adbfe..4ab9482 100644
 +
 +Automatic discovery backs up albums. To include every asset in the library, run a whole-library download without album selection. Local deletion and orphan pruning require a whole-library download. Options that delete from iCloud after downloading require one album or a whole-library download.
 diff --git a/src/icloudpd/base.py b/src/icloudpd/base.py
-index 257d736..38321bb 100644
+index 257d7360165cdf3f4536a30ff334190379866ea0..38321bb2dc9e3a5f11c15a059cc4a7c179209528 100644
 --- a/src/icloudpd/base.py
 +++ b/src/icloudpd/base.py
 @@ -47 +47 @@ from tzlocal import get_localzone
@@ -137,7 +118,7 @@ index 257d736..38321bb 100644
 -                                    download_photo(consecutive_files_found, item)
 +                                    download_photo(consecutive_files_found, item, album_directory)
 diff --git a/src/icloudpd/cli.py b/src/icloudpd/cli.py
-index 86f016f..7b40111 100644
+index 86f016f019135357af809a02537889b2f9de29a0..7b401117e80e38612333b6468708ac847a1f2c0d 100644
 --- a/src/icloudpd/cli.py
 +++ b/src/icloudpd/cli.py
 @@ -5,0 +6,2 @@ import sys
@@ -208,14 +189,14 @@ index 86f016f..7b40111 100644
 +            )
 +        return folder_structure
 diff --git a/src/icloudpd/config.py b/src/icloudpd/config.py
-index 31557fe..b6921ad 100644
+index 31557fe0d14c6c06a759f368f30aaf56781070e5..b6921ad87359c8e68960be71bb53b026b82b6339 100644
 --- a/src/icloudpd/config.py
 +++ b/src/icloudpd/config.py
 @@ -25,0 +26,2 @@ class _DefaultConfig:
 +    auto_discovery_album: bool = False
 +    exclude_albums: Sequence[str] = ()
 diff --git a/src/icloudpd/paths.py b/src/icloudpd/paths.py
-index 30785c5..27cb224 100644
+index 30785c59967714c7ac6e594fddea5b26791a8566..27cb22495762c39be40b6c98c93c7be671ac736f 100644
 --- a/src/icloudpd/paths.py
 +++ b/src/icloudpd/paths.py
 @@ -3,0 +4 @@ import os
@@ -235,9 +216,64 @@ index 30785c5..27cb224 100644
 +    )
 +
 +
+diff --git a/src/pyicloud_ipd/base.py b/src/pyicloud_ipd/base.py
+index ebdd0d257928970e1b3e92c279fed2309a16f532..3f1047833227112ee53cae7accc64d4d8d8ca1aa 100644
+--- a/src/pyicloud_ipd/base.py
++++ b/src/pyicloud_ipd/base.py
+@@ -69,0 +70,13 @@ class TrustedPhoneContextProvider(NamedTuple):
++def _init_refused_once(response: Response) -> bool:
++    """Whether Apple refused signin/init with the answer that a second attempt gets past (#1499)"""
++    if response.status_code != 400:
++        return False
++    try:
++        errors = response.json().get("serviceErrors")
++    except (ValueError, AttributeError):
++        return False
++    return isinstance(errors, list) and any(
++        isinstance(error, dict) and error.get("code") == "-900007" for error in errors
++    )
++
++
+@@ -414,9 +426,0 @@ class PyiCloudService:
+-        usr = srp.User(self.apple_id, srp_password, hash_alg=srp.SHA256, ng_type=srp.NG_2048)
+-        uname, A = usr.start_authentication()
+-        data = {
+-            "a": base64.b64encode(A).decode(),
+-            "accountName": uname,
+-            "protocols": ["s2k", "s2k_fo"],
+-        }
+-
+-        headers = self._get_auth_headers(origin_referer_headers(self.AUTH_ROOT_ENDPOINT))
+@@ -438,3 +442,6 @@ class PyiCloudService:
+-            with self.use_rules(rules):
+-                response = self.session.post(
+-                    f"{self.AUTH_ENDPOINT}/signin/init", data=json.dumps(data), headers=headers
++            # Apple can refuse the first signin/init for an account with 400 and -900007, and
++            # accept one sent straight after with a new key and the scnt from the refusal; the
++            # browser does the same (#1499)
++            for attempt in range(2):
++                usr = srp.User(
++                    self.apple_id, srp_password, hash_alg=srp.SHA256, ng_type=srp.NG_2048
+@@ -441,0 +449,13 @@ class PyiCloudService:
++                uname, A = usr.start_authentication()
++                data = {
++                    "a": base64.b64encode(A).decode(),
++                    "accountName": uname,
++                    "protocols": ["s2k", "s2k_fo"],
++                }
++                headers = self._get_auth_headers(origin_referer_headers(self.AUTH_ROOT_ENDPOINT))
++                with self.use_rules(rules):
++                    response = self.session.post(
++                        f"{self.AUTH_ENDPOINT}/signin/init", data=json.dumps(data), headers=headers
++                    )
++                if attempt > 0 or not _init_refused_once(response):
++                    break
+@@ -615,0 +636,2 @@ class PyiCloudService:
++            # Apple requires the frame ID on signin/init (upstream #1557).
++            "X-Apple-Frame-Id": self.client_id,
 diff --git a/tests/test_album_watch.py b/tests/test_album_watch.py
 new file mode 100644
-index 0000000..96f91be
+index 0000000000000000000000000000000000000000..96f91bead08d56533057a58db772cd65a540f955
 --- /dev/null
 +++ b/tests/test_album_watch.py
 @@ -0,0 +1,104 @@
@@ -345,51 +381,9 @@ index 0000000..96f91be
 +
 +    assert clock.sleep.call_count == 2
 +    assert fetch.call_count == 3
-diff --git a/tests/test_only_print_filenames_albums.py b/tests/test_only_print_filenames_albums.py
-index 066aa2f..d75b984 100644
---- a/tests/test_only_print_filenames_albums.py
-+++ b/tests/test_only_print_filenames_albums.py
-@@ -58,2 +58,2 @@ class OnlyPrintFilenamesAlbumsTestCase(TestCase):
--                os.path.join(data_dir, os.path.normpath("2018/07/31/IMG_7409.JPG")),
--                os.path.join(data_dir, os.path.normpath("2018/07/31/IMG_7409.MOV")),
-+                os.path.join(data_dir, os.path.normpath("Library/2018/07/31/IMG_7409.JPG")),
-+                os.path.join(data_dir, os.path.normpath("Library/2018/07/31/IMG_7409.MOV")),
-diff --git a/tests/test_prune.py b/tests/test_prune.py
-index 59980b1..e83b0a1 100644
---- a/tests/test_prune.py
-+++ b/tests/test_prune.py
-@@ -474 +474 @@ def run_shared_download(
--    downloader: Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult],
-+    downloader: Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult],
-@@ -510,2 +510,4 @@ def downloader_for(
--) -> Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult]:
--    def download(_icloud: PyiCloudService, _counter: Counter, item: PhotoAsset) -> DownloadResult:
-+) -> Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult]:
-+    def download(
-+        _icloud: PyiCloudService, _counter: Counter, item: PhotoAsset, _album: str
-+    ) -> DownloadResult:
-
-From 7999f812cae88990baa266cb5f12f3df0921072e Mon Sep 17 00:00:00 2001
-From: Filippo Ferrazini <ff@nethive.it>
-Date: Sun, 20 Dec 2026 10:10:08 +0100
-Subject: [PATCH] Backport the iCloud sign-in compatibility fix
-
----
- src/pyicloud_ipd/base.py   |  2 ++
- tests/test_auth_headers.py | 16 ++++++++++++++++
- 2 files changed, 18 insertions(+)
- create mode 100644 tests/test_auth_headers.py
-
-diff --git a/src/pyicloud_ipd/base.py b/src/pyicloud_ipd/base.py
-index ebdd0d2..7fddf6d 100644
---- a/src/pyicloud_ipd/base.py
-+++ b/src/pyicloud_ipd/base.py
-@@ -615,0 +616,2 @@ class PyiCloudService:
-+            # Apple requires the frame ID on signin/init (upstream #1557).
-+            "X-Apple-Frame-Id": self.client_id,
 diff --git a/tests/test_auth_headers.py b/tests/test_auth_headers.py
 new file mode 100644
-index 0000000..83d8bc1
+index 0000000000000000000000000000000000000000..83d8bc1e0a6ed80249e0a76ecd636235dce762d9
 --- /dev/null
 +++ b/tests/test_auth_headers.py
 @@ -0,0 +1,16 @@
@@ -409,3 +403,111 @@ index 0000000..83d8bc1
 +
 +        self.assertEqual(headers["X-Apple-Frame-Id"], service.client_id)
 +        self.assertEqual(headers["X-Apple-OAuth-State"], service.client_id)
+diff --git a/tests/test_only_print_filenames_albums.py b/tests/test_only_print_filenames_albums.py
+index 066aa2f2da45b5ec8d8d5345ea7cd860a309a1ac..d75b984acd41b2327d750ed63180bc3e229bc975 100644
+--- a/tests/test_only_print_filenames_albums.py
++++ b/tests/test_only_print_filenames_albums.py
+@@ -58,2 +58,2 @@ class OnlyPrintFilenamesAlbumsTestCase(TestCase):
+-                os.path.join(data_dir, os.path.normpath("2018/07/31/IMG_7409.JPG")),
+-                os.path.join(data_dir, os.path.normpath("2018/07/31/IMG_7409.MOV")),
++                os.path.join(data_dir, os.path.normpath("Library/2018/07/31/IMG_7409.JPG")),
++                os.path.join(data_dir, os.path.normpath("Library/2018/07/31/IMG_7409.MOV")),
+diff --git a/tests/test_prune.py b/tests/test_prune.py
+index 59980b17de9b92cdf0a1fe7325215f800c36d8cb..e83b0a134a25a6b0704ea4442e7a181d71917afe 100644
+--- a/tests/test_prune.py
++++ b/tests/test_prune.py
+@@ -474 +474 @@ def run_shared_download(
+-    downloader: Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult],
++    downloader: Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult],
+@@ -510,2 +510,4 @@ def downloader_for(
+-) -> Callable[[PyiCloudService, Counter, PhotoAsset], DownloadResult]:
+-    def download(_icloud: PyiCloudService, _counter: Counter, item: PhotoAsset) -> DownloadResult:
++) -> Callable[[PyiCloudService, Counter, PhotoAsset, str], DownloadResult]:
++    def download(
++        _icloud: PyiCloudService, _counter: Counter, item: PhotoAsset, _album: str
++    ) -> DownloadResult:
+diff --git a/tests/test_sign_in_error.py b/tests/test_sign_in_error.py
+index 9098405a8be02aeb9a127bbcf01e418079f9f00c..e6d8d98ac735635cf34ae11fee451808e1d59b41 100644
+--- a/tests/test_sign_in_error.py
++++ b/tests/test_sign_in_error.py
+@@ -0,0 +1 @@
++import base64
+@@ -79,0 +81,11 @@ class AppleSignInErrorTestCase(TestCase):
++REFUSAL_BODY = json.dumps(
++    {"iteration": 0, "serviceErrors": [{"code": "-900007", "suppressDismissal": False}]}
++)
++
++
++def answer(status_code: int, text: str) -> mock.Mock:
++    response = mock.Mock(status_code=status_code, ok=status_code < 400, text=text)
++    response.json.side_effect = lambda: json.loads(text)
++    return response
++
++
+@@ -83,3 +95,14 @@ class SrpInitRefusedTestCase(TestCase):
+-    def init(self, status_code: int, text: str) -> PyiCloudFailedLoginException:
+-        response = mock.Mock(status_code=status_code, ok=status_code < 400, text=text)
+-        response.json.side_effect = lambda: json.loads(text)
++    def service(self, *responses: Any) -> SimpleNamespace:
++        return SimpleNamespace(
++            apple_id="jdoe@gmail.com",
++            AUTH_ENDPOINT="https://idmsa.apple.com/appleauth/auth",
++            AUTH_ROOT_ENDPOINT="https://idmsa.apple.com",
++            response_observer=None,
++            use_rules=lambda rules: nullcontext(rules),
++            _get_auth_headers=mock.Mock(side_effect=lambda overrides=None: dict(overrides or {})),
++            session=mock.Mock(**{"post.side_effect": list(responses)}),
++            session_data={},
++        )
++
++    def init(self, status_code: int, text: str, posts: int = 1) -> PyiCloudFailedLoginException:
++        response = answer(status_code, text)
+@@ -97 +120 @@ class SrpInitRefusedTestCase(TestCase):
+-        service.session.post.assert_called_once()
++        self.assertEqual(posts, service.session.post.call_count)
+@@ -108 +131,2 @@ class SrpInitRefusedTestCase(TestCase):
+-        error = self.init(400, body)
++        # refused twice: the second attempt gets the same answer
++        error = self.init(400, body, posts=2)
+@@ -115,0 +140,41 @@ class SrpInitRefusedTestCase(TestCase):
++    def test_second_init_after_a_refusal_goes_on(self) -> None:
++        """Apple refuses the first signin/init for some accounts and accepts the next one; the
++        browser sends it again with a new key and the scnt from the refusal (#1499)"""
++        refusal = answer(400, REFUSAL_BODY)
++        accepted = answer(
++            200,
++            json.dumps(
++                {
++                    "iteration": 1000,
++                    "salt": base64.b64encode(b"salt").decode(),
++                    "protocol": "s2k",
++                    "b": base64.b64encode(b"\x02" * 256).decode(),
++                    "c": "c",
++                }
++            ),
++        )
++        wrong_password = answer(401, WRONG_PASSWORD_BODY)
++        service = self.service(refusal, accepted, wrong_password)
++
++        with self.assertRaises(PyiCloudFailedLoginException) as context:
++            PyiCloudService._authenticate_srp(service, "password1")  # type: ignore[arg-type]
++
++        # the sign-in went on to signin/complete, where the password was checked
++        self.assertIn("(-20101)", apple_sign_in_error(context.exception))
++        urls = [call.args[0] for call in service.session.post.call_args_list]
++        self.assertEqual(
++            ["signin/init", "signin/init", "signin/complete"],
++            [url.split("/appleauth/auth/")[1].split("?")[0] for url in urls],
++        )
++        first, second = (
++            json.loads(call.kwargs["data"])["a"] for call in service.session.post.call_args_list[:2]
++        )
++        self.assertNotEqual(first, second)
++        # headers are built again, so the scnt from the refusal is sent
++        self.assertGreaterEqual(service._get_auth_headers.call_count, 2)
++
++    def test_other_refusals_are_not_sent_again(self) -> None:
++        for status_code, text in [(400, WRONG_PASSWORD_BODY), (503, REFUSAL_BODY), (400, "oops")]:
++            with self.subTest(status_code=status_code, text=text):
++                self.init(status_code, text, posts=1)
++
